@@ -32,6 +32,8 @@ from start to finish.
 
 %build
 # Fetches the crates in Cargo.lock, so building needs a network connection.
+# Rust records source paths in the program. Leave out the builder's home folder.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/builder"
 cargo build --release --locked --bin system-updater
 
 %install

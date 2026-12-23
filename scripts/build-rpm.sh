@@ -13,8 +13,10 @@ spec_version=$(sed -n 's/^Version: *//p' system-updater.spec)
 # Keep compiled dependencies between builds. Only the first build is slow.
 export CARGO_TARGET_DIR="$top/cargo"
 mkdir -p "$top/SOURCES"
-git ls-files -z | tar --null --files-from=- --transform "s,^,system-updater-$version/," \
+# Finished packages in releases/ are not part of the source.
+git ls-files -z -- ':!releases' | tar --null --files-from=- --transform "s,^,system-updater-$version/," \
     -czf "$top/SOURCES/system-updater-$version.tar.gz"
 rpmbuild -bb --define "_topdir $top" --define "_rpmdir $top" \
+    --define "_buildhost localhost" \
     --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" system-updater.spec
 ls "$top"/*.rpm

@@ -14,6 +14,8 @@ scripts/ui-test.sh             # plays every run in the real window, off screen
 
 ## Install
 
+Ready-made packages and directions are in [releases](releases/README.md). To build and install one yourself:
+
 ```bash
 scripts/build-rpm.sh
 sudo dnf install --repo=fedora --repo=updates target/rpm/system-updater-*.rpm

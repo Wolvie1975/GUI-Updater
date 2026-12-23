@@ -134,6 +134,7 @@ system-updater/
     build-rpm.sh  builds the RPM
   data/           .desktop file, icon, metainfo
   system-updater.spec
+  releases/       finished RPMs and directions
 ```
 
 ```rust
