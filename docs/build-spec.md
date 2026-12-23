@@ -1,6 +1,6 @@
 # System Updater build spec
 
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 ## Goal
 
@@ -36,7 +36,11 @@ The app asks Fedora’s `dnf5daemon-server` to do the work over D-Bus. The daemo
 
 Open a session with `SessionManager.open_session` first and close it at the end. All names are under `org.rpm.dnf.v0` ([API reference](https://dnf5.readthedocs.io/en/stable/dnf_daemon/dnf5daemon_dbus_api.8.html)).
 
-**Fallback:** if the daemon route cannot keep to one password prompt, run `pkexec dnf upgrade --refresh -y` and show its output as the log. Progress would then be by stage only.
+**First use:** the daemon creates its cache by copying the system’s, which may be old, and `clean` fails until that exists. If `/var/cache/dnf5daemon-server` is missing, call `read_all_repos`, `clean`, then `Base.reset` before the normal steps.
+
+**When the upgrade includes the daemon:** `dnf5daemon-server` is restarted near the end of its own upgrade, and `do_transaction` returns an error although every package was installed. If the plan includes that package and `do_transaction` fails, check that every planned package is installed. If so, show Done and recommend a restart. Otherwise show Failed.
+
+The `pkexec dnf` fallback is not needed, because one password covers the run.
 
 ## Progress
 
@@ -46,13 +50,15 @@ The window shows one overall bar and four stages. Each stage is driven by a call
 | --- | --- | --- | --- |
 | Refresh package lists | Button pressed | Repository name | 8% |
 | Work out changes | `read_all_repos` returns | Package counts | 6% |
-| Download | `do_transaction` called | MB done, from `download_progress`, of the total package size from `resolve` | 41% |
+| Download | `do_transaction` called | MB done, from `download_progress`, of the total `download_size` from `resolve` | 41% |
 | Install | `transaction_before_begin` | Current package and count, from `transaction_action_start` and `transaction_action_progress` | 45% |
 
 - The run ends when `do_transaction` returns or errors. `transaction_after_complete` only covers the RPM step, so it misses failed downloads, cancellation and a refused password.
 - `download_add_new` can describe a repository as well as a package, so it does not mark the start of a stage
-- Count packages against the list from `resolve`, because RPM may also report the removal of old versions
-- On `transaction_script_start`, show “Running setup scripts” so slow kernel scripts do not look stuck
+- Download IDs start with `repo:` or `package:`. Small packages may send only `download_end`, so count those as complete.
+- `download_mirror_failure` is not a failed download. The daemon tries another mirror.
+- `transaction_action_start` also reports the removal of old versions, as action 1. Leave those out of the package count.
+- Setup scripts run after the last package, and took about as long as the packages in the test (45 of 94 seconds). Give packages 30% of the bar and scripts the last 15%, and show “Running setup scripts” from `transaction_script_start`.
 - Ignore signals whose session path is not ours
 - Each signal also adds a line to the log
 
@@ -69,7 +75,7 @@ There is one window with four states. The first three are drawn below as concept
 
 If there is nothing to upgrade, Done says the system is up to date. It still lists skipped packages and any restart that is due.
 
-**Skipped packages:** if some packages cannot be upgraded, install the rest and call out the skipped ones on Done, with reasons from `Goal.get_transaction_problems_string()`.
+**Skipped packages:** if some packages cannot be upgraded, install the rest and call out the skipped ones on Done, taken from the `Skipped` items that `resolve` returns. Each has a short `reason_skipped`, such as “conflict”. `Goal.get_transaction_problems_string()` has the full explanation, which goes in the log.
 
 **Restart message:** after a run, run `dnf --assumeno needs-restarting --json` and read `reboot_required`. If true, Done says a restart is needed. `--assumeno` stops it from waiting on a signing key question. If it fails, say the restart check failed instead of saying no restart is needed.
 
@@ -110,7 +116,7 @@ Rust with a small set of crates, in one binary:
 - `tracing` for logs to the journal
 - `async-channel` to pass progress and commands between the run and the window
 
-`zbus` and `tracing` are added in milestone 2, when something uses them.
+`tracing` is added in milestone 3, when something uses it.
 
 ```
 system-updater/
@@ -121,8 +127,11 @@ system-updater/
     upgrade.rs    runs the upgrade, emits Progress
     dnf.rs        zbus proxies for org.rpm.dnf.v0
     demo.rs       fake run for --demo
+    bin/
+      daemon-test.rs  runs a real upgrade in a VM and prints every signal
   scripts/
     ui-test.sh    plays every demo run off screen
+    vm.sh         manages the test VMs
   data/           .desktop file, icon, metainfo
   system-updater.spec
 ```
@@ -165,13 +174,15 @@ Install it as a locally built RPM. It does not need to meet Fedora’s packaging
 ## Milestones
 
 1. **Window with a fake run.** Built. `--demo` plays every state, including failure, skipped packages and cancellation.
-2. **Command-line test of the daemon.** A small Rust program runs the upgrade in a Fedora 45 VM and prints every signal. Done when it needs one password and changes the same packages as the `dnf` command on a cloned VM.
+2. **Command-line test of the daemon.** Done, see the results below. A small Rust program runs the upgrade in a Fedora 45 VM and prints every signal. Done when it needs one password and changes the same packages as the `dnf` command on a cloned VM.
 3. **Join the two.** Done when a kernel upgrade in the VM shows correct progress and asks for a restart.
 4. **Package it.** RPM, icon and menu entry.
 
+**Milestone 2 results** (dnf5 5.4.10, 2026-12-23): an upgrade of 175 packages, plus 6 new ones, needed one password and left the same 460 packages as `dnf upgrade --refresh -y` on the twin VM. The password is asked for when `do_transaction` starts. Refreshing and working out changes need none.
+
 ## Open decisions
 
-- [ ] Can refresh and install share one password prompt? The transaction permission is `auth_admin_keep`, so it looks possible. Milestone 2 checks whether `clean` adds a prompt, and decides whether the fallback is needed.
+- [x] Can refresh and install share one password prompt? Yes. Only `do_transaction` asks.
 - [x] App name: “System Updater”. Personal use, so no need for a unique name.
 - [x] License: none for now. Choose one before sharing the app.
 

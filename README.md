@@ -10,3 +10,5 @@ cargo run -- --demo=failure    # or start with one
 cargo test                     # quick tests
 scripts/ui-test.sh             # plays every run in the real window, off screen
 ```
+
+`daemon-test` runs a real upgrade and prints every signal. It refuses to run outside a virtual machine; `scripts/vm.sh` manages the test VMs.
