@@ -131,6 +131,7 @@ system-updater/
   scripts/
     ui-test.sh    plays every demo run off screen
     vm.sh         manages the test VMs
+    build-rpm.sh  builds the RPM
   data/           .desktop file, icon, metainfo
   system-updater.spec
 ```
@@ -179,7 +180,7 @@ Install it as a locally built RPM. It does not need to meet Fedora’s packaging
 1. **Window with a fake run.** Built. `--demo` plays every state, including failure, skipped packages and cancellation.
 2. **Command-line test of the daemon.** Done, see the results below. A small Rust program runs the upgrade in a Fedora 45 VM and prints every signal. Done when it needs one password and changes the same packages as the `dnf` command on a cloned VM.
 3. **Join the two.** Built, see the results below. Done when a kernel upgrade in the VM shows correct progress and asks for a restart.
-4. **Package it.** RPM, icon and menu entry.
+4. **Package it.** Built. RPM, icon and menu entry, tested from COSMIC’s app menu in the VM.
 
 **Milestone 2 results** (dnf5 5.4.10, 2026-12-23): an upgrade of 175 packages, plus 6 new ones, needed one password and left the same 460 packages as `dnf upgrade --refresh -y` on the twin VM. Refreshing and working out changes need no password.
 

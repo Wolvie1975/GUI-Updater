@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=System Updater
+GenericName=Package Updater
+Comment=Upgrade every package on this computer
+Exec=system-updater
+Icon=io.github.Wolvie1975.SystemUpdater
+Terminal=false
+Categories=System;PackageManager;
+Keywords=update;upgrade;dnf;packages;
+StartupNotify=true

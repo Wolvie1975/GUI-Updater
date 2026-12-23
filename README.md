@@ -12,6 +12,15 @@ scripts/ui-test.sh             # plays every run in the real window, off screen
 
 `daemon-test` runs a real upgrade and prints every signal. It refuses to run outside a virtual machine; `scripts/vm.sh` manages the test VMs.
 
+## Install
+
+```bash
+scripts/build-rpm.sh
+sudo dnf install --repo=fedora --repo=updates target/rpm/system-updater-*.rpm
+```
+
+The first build takes a few minutes and downloads the Rust crates. To release a new version, change it in both `Cargo.toml` and `system-updater.spec`.
+
 ## If a repository is skipped because of its signing key
 
 The update service keeps its own list of trusted keys for package lists. If `sudo dnf upgrade` already trusts the repository, copy its key across once, after the app has run at least once. `NAME` is the start of the folder name, such as `mwt-packages`:
