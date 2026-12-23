@@ -7,8 +7,9 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{gio, glib};
 
-use crate::demo::Scenario;
-use crate::upgrade::{self, Change, Command, Mode, Progress, Restart, STAGES};
+use crate::demo::{self, Scenario};
+use crate::dnf;
+use crate::upgrade::{self, Change, Command, Progress, Restart, STAGES};
 
 const READY: &str = "ready";
 const RUNNING: &str = "running";
@@ -22,6 +23,12 @@ const STAGE_NAMES: [&str; STAGES] = [
     "Install",
 ];
 
+#[derive(Clone, Copy, Debug)]
+pub enum Mode {
+    Real,
+    Demo { scenario: Scenario, step_ms: u64 },
+}
+
 pub struct Ui {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
@@ -29,6 +36,7 @@ pub struct Ui {
     mode: Cell<Mode>,
 
     note: gtk::Label,
+    last_upgrade: gtk::Label,
     upgrade: gtk::Button,
 
     title: gtk::Label,
@@ -47,7 +55,6 @@ pub struct Ui {
     log: gtk::TextBuffer,
     last: RefCell<Option<Progress>>,
     commands: RefCell<Option<Sender<Command>>>,
-    key_dialog: RefCell<Option<adw::AlertDialog>>,
 }
 
 impl Ui {
@@ -63,8 +70,8 @@ impl Ui {
         ready.set_valign(gtk::Align::Center);
         ready.append(&note);
         ready.append(&label("Upgrade this computer", &["title-1"]));
-        // Sample text. Milestone 3 reads the real date from History.list.
-        ready.append(&label("Last upgraded 5 days ago", &["dim-label"]));
+        let last_upgrade = label("", &["dim-label"]);
+        ready.append(&last_upgrade);
         ready.append(&upgrade);
         ready.append(&label(
             "Checks for the newest packages, then installs all of them. You enter your password once.",
@@ -150,6 +157,7 @@ impl Ui {
             stack,
             mode: Cell::new(mode),
             note,
+            last_upgrade,
             upgrade,
             title,
             detail,
@@ -164,9 +172,9 @@ impl Ui {
             log,
             last: RefCell::default(),
             commands: RefCell::default(),
-            key_dialog: RefCell::default(),
         });
         ui.connect(&header);
+        ui.show_last_upgrade();
         ui
     }
 
@@ -204,7 +212,9 @@ impl Ui {
         });
 
         // Demo only: choose which run to play.
-        let Mode::Demo { scenario, step_ms } = self.mode.get();
+        let Mode::Demo { scenario, step_ms } = self.mode.get() else {
+            return;
+        };
         let names = Scenario::ALL.map(Scenario::id);
         let picker = gtk::DropDown::from_strings(&names);
         picker.set_tooltip_text(Some("Demo run to play next"));
@@ -221,6 +231,43 @@ impl Ui {
             }
         });
         header.pack_start(&picker);
+    }
+
+    fn show_last_upgrade(self: &Rc<Self>) {
+        match self.mode.get() {
+            Mode::Demo { .. } => self.last_upgrade.set_label("Last upgraded 5 days ago"),
+            Mode::Real => {
+                let ui = self.clone();
+                glib::spawn_future_local(async move {
+                    let last =
+                        async { dnf::last_upgrade(&zbus::Connection::system().await?).await };
+                    ui.last_upgrade.set_label(&match last.await {
+                        Ok(Some(time)) => format!("Last upgraded {}", days_ago(time)),
+                        Ok(None) => "No upgrades recorded yet".into(),
+                        Err(error) => {
+                            eprintln!("Could not read the upgrade history: {error}");
+                            "Could not read when the last upgrade ran".into()
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    fn restart(self: &Rc<Self>) {
+        if let Mode::Demo { .. } = self.mode.get() {
+            self.toasts
+                .add_toast(adw::Toast::new("Demo: the computer would restart now"));
+            return;
+        }
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let restart = async { dnf::restart_computer(&zbus::Connection::system().await?).await };
+            if let Err(error) = restart.await {
+                ui.toasts
+                    .add_toast(adw::Toast::new(&format!("Could not restart: {error}")));
+            }
+        });
     }
 
     fn state(&self) -> String {
@@ -259,7 +306,13 @@ impl Ui {
         let (command_tx, command_rx) = async_channel::unbounded();
         self.commands.replace(Some(command_tx));
 
-        glib::spawn_future_local(upgrade::run(self.mode.get(), progress_tx, command_rx));
+        self.detail.set_label("Contacting the update service");
+        match self.mode.get() {
+            Mode::Real => glib::spawn_future_local(upgrade::run(progress_tx, command_rx)),
+            Mode::Demo { scenario, step_ms } => {
+                glib::spawn_future_local(demo::run(scenario, step_ms, progress_tx, command_rx))
+            }
+        };
         let ui = self.clone();
         glib::spawn_future_local(async move {
             while let Ok(progress) = progress_rx.recv().await {
@@ -296,6 +349,13 @@ impl Ui {
             Progress::Resolving => self
                 .detail
                 .set_label("Comparing installed and available packages"),
+            Progress::Authorizing => self
+                .detail
+                .set_label("Waiting for your permission to install"),
+            Progress::CheckingRestart => self
+                .detail
+                .set_label("Checking whether a restart is needed"),
+            Progress::Note(_) => {}
             Progress::Downloading { done, total } => {
                 self.detail
                     .set_label(&format!("{} of {}", megabytes(*done), megabytes(*total)));
@@ -314,14 +374,10 @@ impl Ui {
                     .0
                     .set_label(&format!("Install {}", packages(*count as usize)));
             }
-            Progress::RunningScripts { package } => {
+            Progress::RunningScripts { package, .. } => {
                 self.detail
                     .set_label(&format!("Running setup scripts for {package}"));
             }
-            Progress::ConfirmKey {
-                user_id,
-                fingerprint,
-            } => self.ask_about_key(user_id, fingerprint),
             Progress::Finished {
                 changed,
                 skipped,
@@ -336,13 +392,14 @@ impl Ui {
                 let body = if skipped.is_empty() {
                     body
                 } else {
-                    "Some packages were skipped."
+                    "Something was skipped. Open the app for details."
                 };
-                self.finish(DONE, &done_title(changed), body);
+                self.finish(DONE, &done_title(changed, skipped), body);
             }
             Progress::Cancelled { note } => {
                 self.note.set_label(note);
                 self.note.set_visible(true);
+                self.show_last_upgrade();
                 self.finish(READY, "Upgrade cancelled", note);
             }
             Progress::Failed { reason } => {
@@ -380,9 +437,6 @@ impl Ui {
 
     /// Show the end state, and notify if the window was closed during the run.
     fn finish(&self, state: &str, title: &str, body: &str) {
-        if let Some(dialog) = self.key_dialog.take() {
-            dialog.force_close();
-        }
         self.stack.set_visible_child_name(state);
         if !self.window.is_visible()
             && let Some(app) = self.window.application()
@@ -393,28 +447,6 @@ impl Ui {
         }
     }
 
-    fn ask_about_key(self: &Rc<Self>, user_id: &str, fingerprint: &str) {
-        // The run is waiting for an answer, so a closed window has to come back.
-        self.window.present();
-        let dialog = adw::AlertDialog::new(
-            Some("Trust this signing key?"),
-            Some(&format!(
-                "A repository uses a key this computer has not seen before.\n\n{user_id}\n\n{fingerprint}"
-            )),
-        );
-        dialog.add_responses(&[("no", "Do not trust"), ("yes", "Trust key")]);
-        dialog.set_response_appearance("yes", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("no"));
-        dialog.set_close_response("no");
-        let ui = self.clone();
-        dialog.connect_response(None, move |_, response| {
-            ui.key_dialog.replace(None);
-            ui.command(Command::KeyAnswer(response == "yes"));
-        });
-        dialog.present(Some(&self.window));
-        self.key_dialog.replace(Some(dialog));
-    }
-
     fn done_page(
         self: &Rc<Self>,
         changed: &[Change],
@@ -423,7 +455,7 @@ impl Ui {
     ) -> gtk::Box {
         let page = column(18);
         page.append(&icon("object-select-symbolic", "success"));
-        page.append(&label(&done_title(changed), &["title-1"]));
+        page.append(&label(&done_title(changed, skipped), &["title-1"]));
         page.append(&label(
             match restart {
                 Restart::Needed => "Restart the computer to finish.",
@@ -439,10 +471,7 @@ impl Ui {
 
         let lists = gtk::Box::new(gtk::Orientation::Vertical, 12);
         if !skipped.is_empty() {
-            lists.append(&left(label(
-                &format!("{} skipped", packages(skipped.len())),
-                &["heading", "warning"],
-            )));
+            lists.append(&left(label("Skipped", &["heading", "warning"])));
             let list = boxed_list();
             for reason in skipped {
                 list.append(&row(&left(label(reason, &[])), &label("", &[])));
@@ -480,12 +509,7 @@ impl Ui {
         if restart == Restart::Needed {
             let now = button("Restart now", &["suggested-action", "pill"]);
             let ui = self.clone();
-            now.connect_clicked(move |_| match ui.mode.get() {
-                Mode::Demo { .. } => {
-                    ui.toasts
-                        .add_toast(adw::Toast::new("Demo: the computer would restart now"));
-                }
-            });
+            now.connect_clicked(move |_| ui.restart());
             page.append(&buttons(&[&close, &now]));
         } else {
             page.append(&buttons(&[&close]));
@@ -510,19 +534,42 @@ fn log_line(last: Option<&Progress>, progress: &Progress) -> Option<String> {
         }
         Progress::Downloading { total, .. } => format!("Downloading {}", megabytes(*total)),
         Progress::Installing { package, .. } => format!("Installing {package}"),
-        Progress::RunningScripts { package } => format!("Running setup scripts for {package}"),
-        Progress::ConfirmKey {
-            user_id,
-            fingerprint,
-        } => format!("New signing key: {user_id} {fingerprint}"),
-        Progress::Finished { changed, .. } => done_title(changed),
+        // Scripts between packages are too many to list.
+        Progress::RunningScripts { step: 0, .. } | Progress::Authorizing => return None,
+        Progress::RunningScripts { package, .. } => format!("Running setup scripts for {package}"),
+        Progress::CheckingRestart => "Checking whether a restart is needed".into(),
+        Progress::Note(note) => note.clone(),
+
+        Progress::Finished {
+            changed, skipped, ..
+        } => done_title(changed, skipped),
         Progress::Cancelled { note } => note.clone(),
         Progress::Failed { reason } => format!("Failed: {reason}"),
     })
 }
 
-fn done_title(changed: &[Change]) -> String {
+fn days_ago(time: i64) -> String {
+    // Compare calendar days, so last night is "yesterday" this morning.
+    let midnight = |time: glib::DateTime| {
+        let (year, month, day) = time.ymd();
+        glib::DateTime::from_local(year, month, day, 0, 0, 0.0)
+    };
+    let now = glib::DateTime::now_local().and_then(midnight);
+    let then = glib::DateTime::from_unix_local(time).and_then(midnight);
+    let (Ok(now), Ok(then)) = (now, then) else {
+        return "at an unknown time".into();
+    };
+    // Days are 23 or 25 hours long when the clocks change.
+    match (now.difference(&then).as_hours() + 12) / 24 {
+        ..=0 => "today".into(),
+        1 => "yesterday".into(),
+        days => format!("{days} days ago"),
+    }
+}
+
+fn done_title(changed: &[Change], skipped: &[String]) -> String {
     match changed.len() {
+        0 if !skipped.is_empty() => "No packages upgraded".into(),
         0 => "The system is up to date".into(),
         n => format!("{} upgraded", packages(n)),
     }
@@ -764,17 +811,6 @@ mod tests {
         wait("cancel", || ended(&ui));
         assert_eq!(ui.state(), READY);
         assert!(ui.note.label().contains("cancelled"));
-
-        for (answer, state) in [("no", READY), ("yes", DONE)] {
-            play(&ui, Scenario::NewKey);
-            wait("key question", || ui.key_dialog.borrow().is_some());
-            picture(&ui, "new-key");
-            let dialog = ui.key_dialog.borrow().clone().unwrap();
-            dialog.emit_by_name::<()>("response", &[&answer]);
-            dialog.force_close();
-            wait("key run", || ended(&ui));
-            assert_eq!(ui.state(), state, "key answer {answer}");
-        }
 
         ui.mode.set(Mode::Demo {
             scenario: Scenario::Restart,

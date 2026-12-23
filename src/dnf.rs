@@ -49,15 +49,6 @@ trait Rpm {
     fn upgrade(&self, specs: &[&str], options: Options<'_>) -> zbus::Result<()>;
 }
 
-#[proxy(
-    interface = "org.rpm.dnf.v0.rpm.Repo",
-    default_service = "org.rpm.dnf.v0"
-)]
-trait Repo {
-    #[zbus(name = "confirm_key")]
-    fn confirm_key(&self, key_id: &str, confirmed: bool) -> zbus::Result<()>;
-}
-
 #[proxy(interface = "org.rpm.dnf.v0.Goal", default_service = "org.rpm.dnf.v0")]
 trait Goal {
     #[zbus(name = "resolve")]
@@ -68,6 +59,77 @@ trait Goal {
     fn do_transaction(&self, options: Options<'_>) -> zbus::Result<()>;
 }
 
+#[proxy(
+    interface = "org.rpm.dnf.v0.History",
+    default_service = "org.rpm.dnf.v0"
+)]
+trait History {
+    #[zbus(name = "list")]
+    fn list(&self, options: Options<'_>) -> zbus::Result<Vec<Attributes>>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.login1.Manager",
+    default_service = "org.freedesktop.login1",
+    default_path = "/org/freedesktop/login1"
+)]
+trait Logind {
+    fn reboot(&self, interactive: bool) -> zbus::Result<()>;
+}
+
+const POLKIT_ALLOW_INTERACTION: u32 = 1;
+const CANCELLATION_ID: &str = "system-updater";
+
+#[proxy(
+    interface = "org.freedesktop.PolicyKit1.Authority",
+    default_service = "org.freedesktop.PolicyKit1",
+    default_path = "/org/freedesktop/PolicyKit1/Authority"
+)]
+trait Polkit {
+    fn check_authorization(
+        &self,
+        subject: (&str, Options<'_>),
+        action: &str,
+        details: HashMap<&str, &str>,
+        flags: u32,
+        cancellation_id: &str,
+    ) -> zbus::Result<(bool, bool, HashMap<String, String>)>;
+    fn cancel_check_authorization(&self, cancellation_id: &str) -> zbus::Result<()>;
+}
+
+pub async fn restart_computer(connection: &Connection) -> zbus::Result<()> {
+    LogindProxy::new(connection).await?.reboot(true).await
+}
+
+/// When packages were last upgraded by any tool, in Unix time.
+pub async fn last_upgrade(connection: &Connection) -> zbus::Result<Option<i64>> {
+    // Only the history is needed, so skip loading packages.
+    let session = Session::open_with(
+        connection,
+        Options::from([
+            ("load_system_repo", false.into()),
+            ("load_available_repos", false.into()),
+        ]),
+    )
+    .await?;
+    let options = Options::from([("limit", 100i64.into())]);
+    let history = HistoryProxy::new(connection, &session.path)
+        .await?
+        .list(options)
+        .await;
+    session.close().await?;
+    // Newest first.
+    Ok(history?
+        .iter()
+        .find(|t| has_upgrades(t))
+        .map(|t| number(&t["end"]) as i64))
+}
+
+fn has_upgrades(transaction: &Attributes) -> bool {
+    transaction.contains_key("end")
+        && matches!(transaction.get("upgraded").map(|v| &**v), Some(Variant::Array(list)) if !list.is_empty())
+}
+
 /// One package change from `Goal.resolve`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -76,6 +138,8 @@ pub struct Item {
     /// Why the package cannot be upgraded, such as "conflict".
     pub skipped: Option<String>,
     pub name: String,
+    /// As signals name it, such as `libcurl-0:8.21.0-13.fc45.x86_64`.
+    pub nevra: String,
     pub evr: String,
     pub arch: String,
     pub download_size: u64,
@@ -88,6 +152,7 @@ impl Item {
             action,
             skipped: (kind == "Skipped").then(|| self::text(&attributes, "reason_skipped")),
             name: text("name"),
+            nevra: text("full_nevra"),
             evr: text("evr"),
             arch: text("arch"),
             download_size: package.get("download_size").map_or(0, number),
@@ -136,6 +201,7 @@ pub struct Plan {
     pub problems: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct Session {
     connection: Connection,
     pub path: OwnedObjectPath,
@@ -143,9 +209,13 @@ pub struct Session {
 
 impl Session {
     pub async fn open(connection: &Connection) -> zbus::Result<Self> {
+        Self::open_with(connection, Options::new()).await
+    }
+
+    async fn open_with(connection: &Connection, options: Options<'_>) -> zbus::Result<Self> {
         let path = SessionManagerProxy::new(connection)
             .await?
-            .open_session(Options::new())
+            .open_session(options)
             .await?;
         Ok(Self {
             connection: connection.clone(),
@@ -200,12 +270,17 @@ impl Session {
         Ok(())
     }
 
+    /// Load repositories. New signing keys are refused: when it may ask, the daemon asks for
+    /// a password before it shows whose key it is. A repository that fails is left out, and
+    /// only a `download_end` signal says so.
     pub async fn read_repos(&self) -> zbus::Result<()> {
         let base = BaseProxy::new(&self.connection, &self.path).await?;
         if base.read_all_repos().await? {
             Ok(())
         } else {
-            Err(zbus::Error::Failure("could not load repositories".into()))
+            Err(zbus::Error::Failure(
+                "The package lists could not be downloaded. Check the network connection.".into(),
+            ))
         }
     }
 
@@ -230,19 +305,59 @@ impl Session {
         })
     }
 
-    /// Download and install the plan. Polkit asks for the password here.
-    pub async fn run_plan(&self) -> zbus::Result<()> {
-        GoalProxy::new(&self.connection, &self.path)
-            .await?
-            .do_transaction(Options::from([("interactive", true.into())]))
+    /// Download the plan's packages and install nothing. This needs no password.
+    pub async fn download(&self) -> zbus::Result<()> {
+        self.do_transaction(Options::from([("downloadonly", true.into())]))
             .await
     }
 
-    pub async fn answer_key(&self, key_id: &str, trust: bool) -> zbus::Result<()> {
-        RepoProxy::new(&self.connection, &self.path)
-            .await?
-            .confirm_key(key_id, trust)
+    /// Install the plan, downloading whatever is missing. Polkit asks for the password
+    /// unless [`Session::authorize`] just did.
+    pub async fn run_plan(&self) -> zbus::Result<()> {
+        self.do_transaction(Options::from([("interactive", true.into())]))
             .await
+    }
+
+    async fn do_transaction(&self, options: Options<'_>) -> zbus::Result<()> {
+        GoalProxy::new(&self.connection, &self.path)
+            .await?
+            .do_transaction(options)
+            .await
+    }
+
+    /// Ask for the password now. Polkit remembers it for a few minutes, so the install
+    /// does not ask again. Returns whether it was given.
+    pub async fn authorize(&self) -> zbus::Result<bool> {
+        let name = self.connection.unique_name().map(|n| n.to_string());
+        let subject = (
+            "system-bus-name",
+            Options::from([("name", name.unwrap_or_default().into())]),
+        );
+        let (authorized, _, _) = PolkitProxy::new(&self.connection)
+            .await?
+            .check_authorization(
+                subject,
+                "org.rpm.dnf.v0.rpm.execute_trusted_transaction",
+                HashMap::new(),
+                POLKIT_ALLOW_INTERACTION,
+                CANCELLATION_ID,
+            )
+            .await?;
+        Ok(authorized)
+    }
+
+    /// Close the password dialog opened by [`Session::authorize`].
+    pub async fn stop_authorizing(&self) -> zbus::Result<()> {
+        PolkitProxy::new(&self.connection)
+            .await?
+            .cancel_check_authorization(CANCELLATION_ID)
+            .await
+    }
+
+    /// Leave, even while a call is running. The daemon then drops the session by itself.
+    /// `close_session` would block it for everyone until the call is done.
+    pub async fn abandon(self) -> zbus::Result<()> {
+        self.connection.close().await
     }
 }
 

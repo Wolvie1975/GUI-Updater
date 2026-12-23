@@ -1,4 +1,5 @@
 mod demo;
+mod dnf;
 mod upgrade;
 mod window;
 
@@ -6,13 +7,13 @@ use adw::prelude::*;
 use gtk::glib;
 
 use demo::Scenario;
-use upgrade::Mode;
+use window::Mode;
 
 const APP_ID: &str = "io.github.Wolvie1975.SystemUpdater";
 
-const USAGE: &str = "Usage: system-updater --demo[=SCENARIO]
+const USAGE: &str = "Usage: system-updater [--demo[=SCENARIO]]
 
-Plays a fake upgrade. Nothing on the system is changed.
+--demo plays a fake upgrade. Nothing on the system is changed.
 Scenarios: ";
 
 fn main() -> glib::ExitCode {
@@ -25,7 +26,12 @@ fn main() -> glib::ExitCode {
         }
     };
 
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    // The demo has its own ID, so it cannot be mistaken for a window that is already open.
+    let id = match mode {
+        Mode::Real => APP_ID.to_owned(),
+        Mode::Demo { .. } => format!("{APP_ID}.Demo"),
+    };
+    let app = adw::Application::builder().application_id(id).build();
     app.connect_activate(move |app| {
         // Launching again, or clicking the notification, brings back a hidden window.
         match app.windows().first() {
@@ -38,7 +44,7 @@ fn main() -> glib::ExitCode {
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Mode, String> {
-    let mut mode = None;
+    let mut mode = Mode::Real;
     for arg in args {
         let scenario = match arg.strip_prefix("--demo") {
             Some("") => Scenario::Restart,
@@ -48,12 +54,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Mode, String> {
                 .ok_or_else(|| format!("Unknown option: {arg}"))?,
             None => return Err(format!("Unknown option: {arg}")),
         };
-        mode = Some(Mode::Demo {
+        mode = Mode::Demo {
             scenario,
             step_ms: 350,
-        });
+        };
     }
-    mode.ok_or_else(|| "Real upgrades are not built yet. Use --demo.".into())
+    Ok(mode)
 }
 
 #[cfg(test)]
@@ -66,13 +72,16 @@ mod tests {
 
     #[test]
     fn arguments() {
-        assert!(parse(&[]).is_err());
+        assert!(matches!(parse(&[]), Ok(Mode::Real)));
         assert!(parse(&["--demo"]).is_ok());
         assert!(parse(&["--demo=nope"]).is_err());
         assert!(parse(&["--demolition"]).is_err());
         for scenario in Scenario::ALL {
             let Mode::Demo { scenario: got, .. } =
-                parse(&[&format!("--demo={}", scenario.id())]).unwrap();
+                parse(&[&format!("--demo={}", scenario.id())]).unwrap()
+            else {
+                panic!("not a demo");
+            };
             assert_eq!(got, scenario);
         }
     }

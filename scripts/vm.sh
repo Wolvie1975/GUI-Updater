@@ -4,12 +4,13 @@
 #   vm.sh ssh NAME [COMMAND...]     run a command in it
 #   vm.sh stop NAME                 shut it down cleanly
 #   vm.sh reset NAME                put it back to the shared starting disk
-# NAME is "app" (upgraded by our program), "dnf" (upgraded by dnf) or "base"
-# (the starting disk itself; changing it breaks the other two until reset).
+# NAME is "app" (upgraded by our program), "dnf" (upgraded by dnf), "desktop" (has a
+# desktop, for testing the window), "desktop-base" (its starting disk) or "base"
+# (the first starting disk; changing a starting disk breaks the VMs that use it).
 # Log in as "test" with the password "test".
 set -eu
 dir=${SYSTEM_UPDATER_VM_DIR:-$HOME/.local/share/system-updater-vm}
-usage() { sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2; }
+usage() { sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2; }
 [ $# -ge 2 ] || usage
 action=$1 name=$2
 shift 2
@@ -17,8 +18,12 @@ case $name in
     base) port=2220 ;;
     app) port=2221 ;;
     dnf) port=2222 ;;
+    desktop) port=2223 ;;
+    desktop-base) port=2224 ;;
     *) usage ;;
 esac
+start_disk=base
+[ "$name" != desktop ] || start_disk=desktop-base
 disk=$dir/$name.qcow2 pidfile=$dir/$name.pid
 
 running() { [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; }
@@ -36,7 +41,7 @@ start)
     qemu-system-x86_64 -name "updater-$name" -machine q35,accel=kvm -cpu host -smp 2 -m 3072 \
         -drive "file=$disk,if=virtio" -drive "file=$dir/seed.iso,if=virtio,format=raw,readonly=on" \
         -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22" \
-        -device virtio-vga -display "$display" -serial "file:$dir/$name.log" \
+        -device virtio-vga -device virtio-tablet-pci -display "$display" -serial "file:$dir/$name.log" \
         -qmp "unix:$dir/$name.qmp,server=on,wait=off" \
         -pidfile "$pidfile" >"$dir/$name.qemu.log" 2>&1 &
     ;;
@@ -50,7 +55,7 @@ stop)
 reset)
     [ "$name" != base ] || { echo "base cannot be reset" >&2; exit 1; }
     if running; then echo "stop $name first" >&2; exit 1; fi
-    qemu-img create -q -f qcow2 -b "$dir/base.qcow2" -F qcow2 "$disk"
+    qemu-img create -q -f qcow2 -b "$dir/$start_disk.qcow2" -F qcow2 "$disk"
     ;;
 *) usage ;;
 esac

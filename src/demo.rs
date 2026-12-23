@@ -13,18 +13,16 @@ pub enum Scenario {
     NoRestart,
     Skipped,
     UpToDate,
-    NewKey,
     PasswordDismissed,
     Failure,
 }
 
 impl Scenario {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Restart,
         Self::NoRestart,
         Self::Skipped,
         Self::UpToDate,
-        Self::NewKey,
         Self::PasswordDismissed,
         Self::Failure,
     ];
@@ -35,7 +33,6 @@ impl Scenario {
             Self::NoRestart => "no-restart",
             Self::Skipped => "skipped",
             Self::UpToDate => "up-to-date",
-            Self::NewKey => "new-key",
             Self::PasswordDismissed => "password-dismissed",
             Self::Failure => "failure",
         }
@@ -97,10 +94,8 @@ impl Demo {
     async fn step(&self, progress: Progress) -> Result<(), Stop> {
         self.send(progress).await;
         glib::timeout_future(self.step).await;
-        while let Ok(command) = self.commands.try_recv() {
-            if command == Command::Cancel {
-                return Err(cancelled("Upgrade cancelled. Nothing was changed."));
-            }
+        if let Ok(Command::Cancel) = self.commands.try_recv() {
+            return Err(cancelled("Upgrade cancelled. Nothing was changed."));
         }
         Ok(())
     }
@@ -109,9 +104,6 @@ impl Demo {
         for repo in ["fedora", "updates", "vscode"] {
             self.step(Progress::Refreshing { repo: repo.into() })
                 .await?;
-        }
-        if scenario == Scenario::NewKey {
-            self.confirm_key().await?;
         }
         self.step(Progress::Resolving).await?;
 
@@ -128,6 +120,7 @@ impl Demo {
             ));
         }
 
+        self.step(Progress::Authorizing).await?;
         let total = 370 * MB;
         for tenth in 0..=10 {
             if scenario == Scenario::Failure && tenth == 6 {
@@ -142,7 +135,7 @@ impl Demo {
 
         // From here on Cancel is ignored, as the real daemon does.
         let packages = match scenario {
-            Scenario::Restart | Scenario::NewKey => &PACKAGES[..],
+            Scenario::Restart => &PACKAGES[..],
             _ => &PACKAGES[4..8],
         };
         for (i, (name, _, new)) in packages.iter().enumerate() {
@@ -156,6 +149,7 @@ impl Demo {
             if *name == "kernel" {
                 self.send(Progress::RunningScripts {
                     package: (*name).into(),
+                    step: 1,
                 })
                 .await;
                 glib::timeout_future(self.step * 6).await;
@@ -173,32 +167,19 @@ impl Demo {
                 .collect(),
             skipped: match scenario {
                 Scenario::Skipped => vec![
+                    "Example Repository (repository): the update service does not trust its signing key"
+                        .into(),
                     "obs-studio 33.0: needs libavcodec 62, which is not available".into(),
                     "obs-studio-libs 33.0: needs obs-studio 33.0".into(),
                 ],
                 _ => vec![],
             },
             restart: match scenario {
-                Scenario::Restart | Scenario::NewKey => Restart::Needed,
+                Scenario::Restart => Restart::Needed,
                 Scenario::Skipped => Restart::Unknown,
                 _ => Restart::NotNeeded,
             },
         })
-    }
-
-    async fn confirm_key(&self) -> Result<(), Stop> {
-        self.send(Progress::ConfirmKey {
-            user_id: "Example Repository <packages@example.com>".into(),
-            fingerprint: "0123 4567 89AB CDEF 0123  4567 89AB CDEF 0123 4567".into(),
-        })
-        .await;
-        match self.commands.recv().await {
-            Ok(Command::KeyAnswer(true)) => Ok(()),
-            Ok(Command::Cancel) => Err(cancelled("Upgrade cancelled. Nothing was changed.")),
-            _ => Err(cancelled(
-                "The signing key was not accepted. Nothing was changed.",
-            )),
-        }
     }
 }
 
