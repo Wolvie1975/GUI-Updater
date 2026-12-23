@@ -34,7 +34,31 @@ To try the app without changing anything:
 system-updater --demo
 ```
 
-If the app says a repository was skipped because of its signing key, see the [main README](../README.md#if-a-repository-is-skipped-because-of-its-signing-key).
+If the app says a repository was skipped because of its signing key, follow the next section.
+
+## If a repository is skipped because of its signing key
+
+Most computers never need this. It only affects repositories that sign their package list as well as their packages, such as GitHub Desktop's. Fedora's own repositories don't.
+
+To see whether a computer has any:
+
+```bash
+grep -l '^repo_gpgcheck *= *1' /etc/yum.repos.d/*.repo
+```
+
+If that lists nothing, there is nothing to do. Otherwise, do this once for each repository the app skips, on each computer:
+
+1. Run `sudo dnf upgrade`, and accept the repository's key if it asks and you trust it.
+2. Open System Updater and press **Upgrade** once, so the update service creates its folder for the repository.
+3. If the app says the repository was skipped, copy its key to the update service. Replace `NAME` with the repository's ID, which is the name in square brackets in its `.repo` file. For GitHub Desktop it is `mwt-packages`.
+
+   ```bash
+   cd /var/cache/libdnf5 && for d in NAME-*; do sudo cp -r "$d/pubring" "/var/cache/dnf5daemon-server/$d/"; done
+   ```
+
+4. Close the app, open it again and press **Upgrade**. The message should be gone.
+
+If the update service's cache is ever cleared, repeat step 3.
 
 ## Remove
 
