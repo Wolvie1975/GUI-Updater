@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.Wolvie1975.SystemUpdater</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>System Updater</name>
+  <summary>Upgrade every package on this computer</summary>
+  <description>
+    <p>One button upgrades every RPM package on a Fedora system and shows progress from start to finish. It says what changed, what was skipped, and whether a restart is needed.</p>
+  </description>
+  <launchable type="desktop-id">io.github.Wolvie1975.SystemUpdater.desktop</launchable>
+  <developer id="io.github.wolvie1975"><name>Wolvie1975</name></developer>
+  <url type="homepage">https://github.com/Wolvie1975/GUI-Updater</url>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="0.1.0" date="2026-12-23"/></releases>
+</component>

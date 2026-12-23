@@ -1,0 +1,4 @@
+.percent { font-size: 2.6em; font-weight: 800; }
+.stage-active { color: var(--accent-color); font-weight: bold; }
+.log { background: #1d1f27; color: #d5d8df; border-radius: 12px; }
+.log textview, .log textview text { background: transparent; color: inherit; }
